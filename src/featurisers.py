@@ -3,13 +3,14 @@ import math
 import os
 import re
 from itertools import islice
+import sys
 import tempfile
-from typing import List
+from dataclasses import dataclass
+from typing import List, Optional
 
 import Bio.PDB
 import numpy as np
 import torch
-from scipy.spatial import distance_matrix
 
 from src import constants
 from src.constants import _3to1
@@ -20,8 +21,7 @@ from src.utils.secondary_structure import renum_pdb_file, \
     calculate_ss, make_ss_matrix
 
 LOG = logging.getLogger(__name__)
-
-
+_3TO1_BYTES = {k.encode(): v for k, v in _3to1.items()}
 _1TO3 = {aa: name for name, aa in _3to1.items()}
 BACKBONE_ATOMS = ("N", "CA", "C", "O")
 
@@ -120,16 +120,131 @@ def get_model_structure_residues(structure_model: Bio.PDB.Structure, chain='A') 
     return residues
 
 
+@dataclass
+class SimpleChain:
+    """Residues and C-alpha coordinates extracted by `read_simple_pdb`."""
+
+    chain_id: str
+    residues: List[Residue]
+    ca_coords: np.ndarray  # float32, shape (n_res, 3)
+
+
+def read_simple_pdb(pdb_path: str) -> Optional[SimpleChain]:
+    """Read a simple single-chain PDB with fixed-column slicing, matching Biopython's PDBParser.
+
+    Accepts Unix-LF files with ATOM records only (in the first model), one chain, standard amino
+    acids, no insertion codes, no revisited residues, and one C-alpha per residue (or C-alphas with
+    distinct alternate-location labels resolved by Biopython's strictly-highest-occupancy rule).
+    Returns None for anything else so the caller falls back to Biopython.
+    """
+    if not pdb_path.endswith('.pdb'):
+        return None
+    try:
+        with open(pdb_path, 'rb') as fh:
+            data = fh.read()
+        if b'\r' in data:
+            return None
+        chain = None
+        seen_model = False
+        order, resname, ca = [], {}, {}
+        ca_altlocs = {}
+        best_occupancy = {}
+        prev_resseq = None
+        backbone = set()
+        for line in data.split(b'\n'):
+            record = line[:6]
+            if record == b'ATOM  ':
+                ch = line[21:22]
+                if chain is None:
+                    chain = ch
+                elif ch != chain:
+                    return None
+                if line[26:27] != b' ':  # insertion code (or truncated line)
+                    return None
+                resseq = int(line[22:26])
+                name = line[17:20]
+                if resseq != prev_resseq:
+                    if order and len(backbone) != len(BACKBONE_ATOMS):
+                        return None
+                    backbone.clear()
+                    if resseq in resname or name not in _3TO1_BYTES:
+                        return None
+                    resname[resseq] = name
+                    order.append(resseq)
+                    prev_resseq = resseq
+                elif resname[resseq] != name:
+                    return None
+                atom = line[12:16]
+                coord = (float(line[30:38]), float(line[38:46]), float(line[46:54]))
+                if not all(map(math.isfinite, coord)):
+                    return None
+                if atom in (b' N  ', b' CA ', b' C  ', b' O  '):
+                    backbone.add(atom)
+                if atom.strip() == b'CA':
+                    if atom != b' CA ':
+                        return None
+                    altloc = line[16:17]
+                    if altloc == b' ':
+                        if resseq in ca:  # duplicate C-alpha or mixed with altlocs
+                            return None
+                        ca[resseq] = coord
+                    else:
+                        # Match Biopython's DisorderedAtom.disordered_add: select the first altloc
+                        # with strictly highest occupancy (> -sys.maxsize).
+                        seen = ca_altlocs.setdefault(resseq, set())
+                        if altloc in seen or (resseq in ca and resseq not in best_occupancy):
+                            return None
+                        occupancy = float(line[54:60])
+                        if not (occupancy > -sys.maxsize):
+                            return None
+                        seen.add(altloc)
+                        if resseq not in best_occupancy or occupancy > best_occupancy[resseq]:
+                            best_occupancy[resseq] = occupancy
+                            ca[resseq] = coord
+            elif record == b'HETATM':
+                return None
+            elif record == b'MODEL ':
+                if seen_model or order:  # second model: only the first is read
+                    break
+                seen_model = True
+            elif record in (b'ENDMDL', b'END   ', b'CONECT'):
+                break
+        if not order or len(ca) != len(order) or len(backbone) != len(BACKBONE_ATOMS):
+            return None
+        residues = [Residue(i + 1, str(seq), _3TO1_BYTES[resname[seq]]) for i, seq in enumerate(order)]
+        coords = np.array([ca[seq] for seq in order], dtype=np.float32)
+        return SimpleChain(chain.decode(), residues, coords)
+    except (ValueError, UnicodeDecodeError, OSError):
+        return None
+
+
+def load_chain(pdb_path: str, chain: Optional[str] = None):
+    """Load `(chain_id, residues, dist_matrix)` using `read_simple_pdb` when possible, else Biopython."""
+    simple = read_simple_pdb(pdb_path)
+    if chain is None:
+        LOG.warning(f"No chain specified for {pdb_path}, using first chain")
+    if simple is not None and chain in (None, simple.chain_id):
+        return simple.chain_id, simple.residues, distance_matrix(simple.ca_coords.astype(np.float16))
+    model_structure = get_model_structure(pdb_path)
+    if chain is None:
+        chain = [c.id for c in model_structure.get_chains()][0]
+    residues = get_model_structure_residues(model_structure, chain=chain)
+    return chain, residues, get_distance(model_structure, chain=chain)
+
+
 def inference_time_create_features(pdb_path, feature_config, chain="A", *,
                                    model_structure: Bio.PDB.Structure=None,
                                    renumber_pdbs=True, stride_path=constants.STRIDE_EXE,
-                                   model_residues=None,
+                                   model_residues=None, dist_matrix=None,
                                    ):
-    if model_structure is None:
-        model_structure = get_model_structure(pdb_path)
     if model_residues is None:
+        if model_structure is None:
+            model_structure = get_model_structure(pdb_path)
         model_residues = get_model_structure_residues(model_structure, chain)
-    dist_matrix = get_distance(model_structure, chain)
+    if dist_matrix is None:
+        if model_structure is None:
+            model_structure = get_model_structure(pdb_path)
+        dist_matrix = get_distance(model_structure, chain)
     source_path = pdb_path
     with tempfile.TemporaryDirectory() as tmpdir:
         stride_chain = chain

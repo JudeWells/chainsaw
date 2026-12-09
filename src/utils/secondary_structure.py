@@ -8,6 +8,7 @@ Objective is to create a secondary structure matrix for each protein
 # should take around 3 minutes for 1000 structures
 """
 
+import logging
 import os
 import re
 import subprocess
@@ -17,7 +18,7 @@ import numpy as np
 from src.constants import _3to1
 from src.errors import NoHydrogenBondsError, StructureError
 from src.utils import pdb_reres
-import logging
+
 LOG = logging.getLogger(__name__)
 
 
@@ -27,7 +28,7 @@ def calculate_ss(pdbfile, chain, stride_path, ssfile='pdb_ss'):
         args = [os.fspath(stride_path), os.fspath(pdbfile), '-r' + (chain.strip() or '-')]
         LOG.info(f"Running command: {' '.join(args)}")
         result = subprocess.run(args, stdout=ssout_file, stderr=subprocess.PIPE,
-                                text=True, errors="replace")
+                                text=True, errors="replace", close_fds=False)
         if result.returncode:
             diagnostic = result.stderr.strip().replace(str(pdbfile), "input structure")
             error_cls = (
@@ -80,7 +81,10 @@ def make_ss_matrix(ss_path, nres, *, chain=None, expected=None):
             if start > end:
                 raise StructureError(f"chain {chain!r}: STRIDE {kind} boundaries are reversed")
         matrix = strand if kind == "Strand" else helix
-        matrix[start:end, start:end] = 1
+        if residue_index is None:
+            matrix[start - 1:end, start - 1:end] = 1
+        else:
+            matrix[start:end, start:end] = 1
     return helix, strand
 
 
