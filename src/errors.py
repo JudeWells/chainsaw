@@ -9,3 +9,7 @@ class PredictionResultExistsError(BaseError):
 
 class FileExistsError(BaseError):
     pass
+
+
+class StructureError(BaseError, ValueError):
+    """The input chain cannot produce validated inference features."""

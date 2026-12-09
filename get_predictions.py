@@ -25,7 +25,8 @@ from src import constants, featurisers
 from src.domain_assignment.util import convert_domain_dict_strings
 from src.factories import pairwise_predictor
 from src.models.results import PredictionResult
-from src.prediction_result_file import PredictionResultsFile
+from src.errors import StructureError
+from src.prediction_result_file import PredictionErrorsFile, PredictionFailure, PredictionResultsFile
 from src.utils import common as common_utils
 from src.utils.pymol_3d_visuals import generate_pymol_image
 
@@ -115,6 +116,7 @@ def predict(model, pdb_path, renumber_pdbs=True, pdbchain=None) -> List[Predicti
                                                     chain=pdbchain,
                                                     renumber_pdbs=renumber_pdbs,
                                                     model_structure=model_structure,
+                                                    model_residues=model_residues,
                                                    )
 
     A_hat, domain_dict, confidence = model.predict(x)
@@ -227,14 +229,16 @@ def get_csv_writer(file_pointer):
     return csv_writer
 
 
+def _input_outcome(fn, pdb_path, **kwargs):
+    try:
+        return fn(pdb_path=pdb_path, **kwargs)
+    except StructureError as exc:
+        return PredictionFailure(pdb_path, str(exc))
+
+
 def main(args):
     outer_save_dir = args.save_dir
-    if args.use_first_chain:
-        # use the first chain in the PDB file
-        pdb_chain_id = None
-    else:
-        pdb_chain_id = 'A'
-
+    pdb_chain_id = None if args.use_first_chain else 'A'
     input_method = get_input_method(args)
     model = load_model(
         model_dir=args.model_dir,
@@ -253,24 +257,39 @@ def main(args):
         allow_skip=args.allow_append,
     )
 
+    errors = PredictionErrorsFile(prediction_results_file)
     if input_method == 'structure_directory':
-        structure_dir = args.structure_directory
-        for idx, fname in enumerate(os.listdir(structure_dir)):
-            suffix = Path(fname).suffix
-            LOG.debug(f"Checking file {fname} (suffix: {suffix}) ..")
-            if suffix not in ACCEPTED_STRUCTURE_FILE_SUFFIXES:
-                continue
+        paths = (os.path.join(args.structure_directory, fname) for fname in os.listdir(args.structure_directory)
+                 if Path(fname).suffix in ACCEPTED_STRUCTURE_FILE_SUFFIXES)
+        renumber = args.renumber_pdbs
+    elif input_method == 'structure_file':
+        paths = [args.structure_file]
+        renumber = True  # preserve the single-file CLI's consecutive STRIDE numbering
+    else:
+        raise NotImplementedError('Not implemented yet')
 
-            chain_id = Path(fname).stem
-            result_exists = prediction_results_file.has_result_for_chain_id(chain_id)
-            if result_exists:
-                LOG.info(f"Skipping file {fname} (result for '{chain_id}' already exists)")
-                continue
+    pdb_paths = []
+    seen = set()
+    for path in paths:
+        chain_id = Path(path).stem
+        if chain_id in seen or prediction_results_file.has_result_for_chain_id(chain_id):
+            LOG.info(f"Skipping file {path} (result for '{chain_id}' already exists)")
+            continue
+        seen.add(chain_id)
+        pdb_paths.append(path)
 
-            pdb_path = os.path.join(structure_dir, fname)
-            LOG.info(f"Making prediction for file {fname} (chain '{chain_id}')")
-            result = predict(model, pdb_path, pdbchain=pdb_chain_id, renumber_pdbs=args.renumber_pdbs)
+    outcomes = (_input_outcome(predict, path, model=model, pdbchain=pdb_chain_id, renumber_pdbs=renumber)
+                for path in pdb_paths)
+    failed = 0
+    try:
+        for result in outcomes:
+            if isinstance(result, PredictionFailure):
+                LOG.error("Failed %s: %s", result.pdb_path, result.reason)
+                errors.record(result)
+                failed += 1
+                continue
             prediction_results_file.add_result(result)
+            errors.resolve(result.chain_id)
             if args.pymol_visual:
                 generate_pymol_image(
                     pdb_path=str(result.pdb_path),
@@ -279,22 +298,15 @@ def main(args):
                     path_to_script=os.path.join(str(outer_save_dir), 'image_gen.pml'),
                     pymol_executable=constants.PYMOL_EXE,
                 )
-    elif input_method == 'structure_file':
-        result = predict(model, args.structure_file, pdbchain=pdb_chain_id)
-        prediction_results_file.add_result(result)
-        if args.pymol_visual:
-            generate_pymol_image(
-                pdb_path=str(result.pdb_path),
-                chopping=result.chopping or '',
-                image_out_path=os.path.join(str(outer_save_dir), f'{result.pdb_path.name.replace(".pdb", "")}.png'),
-                path_to_script=os.path.join(str(outer_save_dir), 'image_gen.pml'),
-                pymol_executable=constants.PYMOL_EXE,
-            )
-    else:
-        raise NotImplementedError('Not implemented yet')
+    finally:
+        prediction_results_file.flush()
+        errors.flush()
 
-    prediction_results_file.flush()
+    if failed:
+        LOG.error("%d input(s) failed. See %s", failed, errors.path)
+        return 1
     LOG.info("DONE")
+    return 0
 
 
 def parse_args():
@@ -338,4 +350,4 @@ def parse_args():
 
 if __name__ == "__main__":
     setup_logging()
-    main(parse_args())
+    sys.exit(main(parse_args()))

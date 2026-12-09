@@ -6,6 +6,9 @@ Class that represents a file with the prediction results
 """
 
 import csv
+import os
+import tempfile
+from dataclasses import dataclass
 from typing import List, OrderedDict
 from pathlib import Path
 import logging
@@ -14,6 +17,62 @@ from .models.results import PredictionResult
 from .errors import PredictionResultExistsError, FileExistsError
 
 LOG = logging.getLogger(__name__)
+
+
+@dataclass
+class PredictionFailure:
+    pdb_path: str
+    reason: str
+
+    @property
+    def chain_id(self):
+        return Path(self.pdb_path).stem
+
+
+class PredictionErrorsFile:
+    """Keep one current failure per input stem, including retries with --append."""
+
+    def __init__(self, results):
+        self.path = results.csv_path.with_suffix(".errors.tsv")
+        self.failures = {}
+        self.dirty = False
+        if self.path.exists():
+            if not results.allow_append:
+                raise FileExistsError(f"Error file '{self.path}' already exists (use --append to retry)")
+            with self.path.open(newline="") as source:
+                for row in csv.DictReader(source, delimiter="\t"):
+                    chain_id = row["chain_id"]
+                    if results.has_result_for_chain_id(chain_id):
+                        self.dirty = True
+                    else:
+                        self.failures[chain_id] = row["reason"]
+
+    def record(self, failure):
+        self.failures[failure.chain_id] = failure.reason
+        self.dirty = True
+
+    def resolve(self, chain_id):
+        if chain_id in self.failures:
+            del self.failures[chain_id]
+            self.dirty = True
+
+    def flush(self):
+        if not self.dirty:
+            return
+        if self.failures:
+            tmp = tempfile.NamedTemporaryFile(mode="w", dir=self.path.parent, newline="", delete=False)
+            try:
+                with tmp:
+                    writer = csv.writer(tmp, delimiter="\t")
+                    writer.writerow(("chain_id", "reason"))
+                    writer.writerows(self.failures.items())
+                os.replace(tmp.name, self.path)
+            finally:
+                Path(tmp.name).unlink(missing_ok=True)
+        else:
+            self.path.unlink(missing_ok=True)
+        self.dirty = False
+
 
 class PredictionResultsFileIter:
     def __init__(self, results_file_class):
@@ -122,6 +181,9 @@ class PredictionResultsFile:
             for result in self._unflushed_results_by_id.values():
                 self.write_csv_result(csv_writer, result)
 
+        self._results_by_id.update(self._unflushed_results_by_id)
+        self._unflushed_results_by_id.clear()
+
     def has_result(self, result: PredictionResult):
         """
         Check if the prediction result already exists in the file
@@ -150,8 +212,6 @@ class PredictionResultsFile:
         self._unflushed_results_by_id[result.chain_id] = result
         if len(self._unflushed_results_by_id) >= self.chunk_size:
             self.flush()
-            self._results_by_id.update(self._unflushed_results_by_id)
-            self._unflushed_results_by_id = OrderedDict()
 
     def add_results(self, results: List[PredictionResult]):
         for res in results:

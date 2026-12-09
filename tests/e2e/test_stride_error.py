@@ -1,47 +1,43 @@
-import os
-from pathlib import Path
+import csv
+import shutil
 import subprocess
+import sys
 
-from test_basic_usage import REPO_ROOT, DATA_DIR, normalise_output
+from test_basic_usage import DATA_DIR, REPO_ROOT
 
-def test_basic_usage(tmp_path):
 
-    # setup test data
-    af_id = "AF-A0A0A9LVA1-F1-model_v4"
-    example_structure_path = DATA_DIR / f"{af_id}.pdb"
-    expected_cols = [
-        ['chain_id', 'sequence_md5', 'nres', 'ndom', 'chopping', 'confidence'],
-        ['AF-A0A0A9LVA1-F1-model_v4', 'aed99aecb8126442b8129ea77da917af', '16', '0', 'NULL', '0.932'],
-    ]
-    expected_output = "\n".join(["\t".join(row) for row in expected_cols])
-    orig_path = Path.cwd()
-    script_path = REPO_ROOT / "get_predictions.py"
-    model_path = REPO_ROOT / "saved_models" / "model_v1"
+def run_cli(inputs, output, *extra):
+    return subprocess.run(
+        [sys.executable, str(REPO_ROOT / "get_predictions.py"), *inputs, "-o", str(output), *extra],
+        cwd=output.parent, capture_output=True, text=True,
+    )
 
-    results_file = tmp_path / "test_output.tsv"
 
-    # make sure we can run this in an isolated directory
-    results_output = None
-    try:
-        os.chdir(str(tmp_path))
-        cmd_args = ["python", str(script_path), "--structure_file", str(example_structure_path), "-o", str(results_file),
-                    "--model_dir", str(model_path), "--renumber_pdbs",
-                    ]
-        completed_process = subprocess.run(cmd_args, check=True, capture_output=True)
-        results_output = results_file.read_text().strip()
-    except subprocess.CalledProcessError as e:
-        print(f"ERROR: CMD: {e.cmd}")
-        print(f"ERROR: STDOUT: {e.stdout.decode()}")
-        print(f"ERROR: STDERR: {e.stderr.decode()}")
-        raise
-    finally:
-        os.chdir(str(orig_path))
+def read_tsv(path):
+    with path.open(newline="") as stream:
+        return list(csv.DictReader(stream, delimiter="\t"))
 
-    # check the process ran successfully
-    assert completed_process.returncode == 0
 
-    # check the output file has the expected content
-    assert normalise_output(results_output) == normalise_output(expected_output)
+def test_failed_chain_is_retryable(tmp_path):
+    source = tmp_path / "target.pdb"
+    shutil.copyfile(DATA_DIR / "AF-A0A0A9LVA1-F1-model_v4.pdb", source)
+    output = tmp_path / "predictions.tsv"
+    errors = tmp_path / "predictions.errors.tsv"
+    inputs = ["--structure_file", str(source)]
 
-    # check that the logs warned about stride failing
-    assert "Stride failed" in completed_process.stderr.decode()
+    failed = run_cli(inputs, output)
+    assert failed.returncode == 1
+    assert "No hydrogen bonds found" in failed.stderr
+    assert not output.exists()
+    rows = read_tsv(errors)
+    assert len(rows) == 1 and rows[0]["chain_id"] == "target"
+    assert "No hydrogen bonds found" in rows[0]["reason"]
+
+    shutil.copyfile(DATA_DIR / "AF-A0A1W2PQ64-F1-model_v4.pdb", source)
+    retry = run_cli(inputs, output, "--append")
+    assert retry.returncode == 0, retry.stderr
+    assert len(read_tsv(output)) == 1
+    assert not errors.exists()
+    saved = output.read_bytes()
+    assert run_cli(inputs, output, "--append").returncode == 0
+    assert output.read_bytes() == saved
