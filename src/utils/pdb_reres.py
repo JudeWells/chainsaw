@@ -117,7 +117,7 @@ def pad_line(line):
     return line[:81]  # 80 + newline character
 
 
-def run(fhandle, starting_resid):
+def run(fhandle, starting_resid, residue_map=None):
     """
     Reset the residue number column to start from a specific number.
 
@@ -129,6 +129,9 @@ def run(fhandle, starting_resid):
 
     starting_resid : int
         The starting residue number.
+    residue_map : dict, optional
+        Record first-model (chain, original residue label, residue name) keys
+        and their renumbered labels for checking STRIDE assignments.
 
     Yields
     ------
@@ -137,11 +140,18 @@ def run(fhandle, starting_resid):
     """
     _pad_line = pad_line
     prev_resid = None  # tracks chain and resid
+    first_model = True
+    seen_model = False
     resid = starting_resid - 1  # account for first residue
     records = ('ATOM', 'HETATM', 'TER', 'ANISOU')
     for line in fhandle:
         line = _pad_line(line)
+        if line.startswith(('ENDMDL', 'END   ', 'CONECT')):
+            first_model = False
         if line.startswith('MODEL'):
+            if seen_model or prev_resid is not None:
+                first_model = False
+            seen_model = True
             resid = starting_resid - 1  # account for first residue
             prev_resid = None  # tracks chain and resid
             yield line
@@ -151,6 +161,9 @@ def run(fhandle, starting_resid):
             if line_resuid != prev_resid:
                 prev_resid = line_resuid
                 resid += 1
+                if residue_map is not None and first_model and line.startswith(('ATOM', 'HETATM')):
+                    label = str(int(line[22:26])) + line[26].strip()
+                    residue_map[line[21], label, line[17:20].strip()] = str(resid) + line[26].strip()
                 if resid > 9999:
                     emsg = 'Cannot set residue number above 9999.\n'
                     sys.stderr.write(emsg)

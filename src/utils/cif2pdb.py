@@ -56,37 +56,33 @@ def rename_chains(structure):
 
     Returns a map between new and old chain IDs, as well as modifying the input structure
     """
-    next_chain = 0  #
-    # single-letters stay the same
     chainmap = {c.id: c.id for c in structure.get_chains() if len(c.id) == 1}
-    for o in structure.get_chains():
-        if len(o.id) != 1:
-            if o.id[0] not in chainmap:
-                chainmap[o.id[0]] = o.id
-                o.id = o.id[0]
-            else:
-                c = int_to_chain(next_chain)
-                while c in chainmap:
-                    next_chain += 1
-                    c = int_to_chain(next_chain)
-                    if next_chain >= 62:
-                        raise OutOfChainsError()
-                chainmap[c] = o.id
-                o.id = c
+    short_ids = {}
+    available = (int_to_chain(i) for i in range(62))
+    for chain in structure.get_chains():
+        old_id = chain.id
+        if len(old_id) == 1:
+            continue
+        if old_id not in short_ids:
+            new_id = old_id[0]
+            if new_id in chainmap:
+                new_id = next((c for c in available if c not in chainmap), None)
+                if new_id is None:
+                    raise OutOfChainsError("More than 62 chain IDs cannot be represented in PDB")
+            chainmap[new_id] = old_id
+            short_ids[old_id] = new_id
+        chain.id = short_ids[old_id]
     return chainmap
 
-def cif2pdb(ciffile):
-    pdbfile = ciffile + ".pdb"
+def cif2pdb(ciffile, pdbfile=None, *, chain_map=None):
+    pdbfile = pdbfile or ciffile + ".pdb"
     strucid = os.path.split(ciffile)[-1].split(".")[0]
     # Read file
     parser = MMCIFParser()
     structure = parser.get_structure(strucid, ciffile)
-    # rename long chains
-    try:
-        chainmap = rename_chains(structure)
-    except OutOfChainsError:
-        logging.error("Too many chains to represent in PDB format")
-        sys.exit(1)
+    chainmap = rename_chains(structure)
+    if chain_map is not None:
+        chain_map.update({old: new for new, old in chainmap.items()})
 
     for new, old in chainmap.items():
         if new != old:

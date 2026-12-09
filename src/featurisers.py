@@ -1,5 +1,9 @@
 import logging
+import math
 import os
+import re
+from itertools import islice
+import tempfile
 from typing import List
 
 import Bio.PDB
@@ -9,25 +13,69 @@ from scipy.spatial import distance_matrix
 
 from src import constants
 from src.constants import _3to1
-from src.utils.cif2pdb import cif2pdb
+from Bio.PDB.PDBExceptions import PDBConstructionException, PDBIOException
+from src.errors import NoHydrogenBondsError, StructureError
+from src.utils.cif2pdb import cif2pdb, OutOfChainsError
 from src.utils.secondary_structure import renum_pdb_file, \
     calculate_ss, make_ss_matrix
 
 LOG = logging.getLogger(__name__)
 
 
+_1TO3 = {aa: name for name, aa in _3to1.items()}
+BACKBONE_ATOMS = ("N", "CA", "C", "O")
+
+
+def _check_coordinates(chain, label, atom, coords):
+    for axis, value in zip("xyz", coords):
+        try:
+            if math.isfinite(float(value)):
+                continue
+        except (TypeError, ValueError):
+            pass
+        raise StructureError(f"chain {chain!r}, residue {label}, atom {atom}: invalid {axis} coordinate")
+
+
+def _explain_parse_error(path, parser, exc):
+    # Biopython reports a PDB line number but omits the atom and failed axis.
+    if path.endswith(".pdb"):
+        match = re.search(r"coordinate.* at line (\d+)", str(exc))
+        if match:
+            with open(path) as source:
+                line = next(islice(source, int(match[1]) - 1, None), "")
+            _check_coordinates(line[21:22], line[22:27].strip(), line[12:16].strip(),
+                              (line[30:38], line[38:46], line[46:54]))
+    elif isinstance(exc, ValueError):
+        # Parse failures happen before Bio.PDB has built residues. Use the atom-site
+        # table it already read to identify the failing coordinate.
+        sites = getattr(parser, "_mmcif_dict", {})
+        fields = ("auth_asym_id", "auth_seq_id", "pdbx_PDB_ins_code", "label_atom_id",
+                  "Cartn_x", "Cartn_y", "Cartn_z")
+        columns = [sites.get("_atom_site." + field, ()) for field in fields]
+        for chain, seq, ins, atom, x, y, z in zip(*columns):
+            label = seq + (ins if ins not in ("?", ".") else "")
+            _check_coordinates(chain, label, atom, (x, y, z))
+    raise StructureError(f"Cannot read structure: {exc}") from exc
+
+
 def get_model_structure(structure_path) -> Bio.PDB.Structure:
-    """
-    Returns the Bio.PDB.Structure object for a given PDB or MMCIF file
-    """
-    structure_id = os.path.split(structure_path)[-1].split('.')[0]
-    if structure_path.endswith('.pdb'):
-        structure = Bio.PDB.PDBParser().get_structure(structure_id, structure_path)
-    elif structure_path.endswith('.cif'):
-        structure = Bio.PDB.MMCIFParser().get_structure(structure_id, structure_path)
+    """Read the first coordinate model and provide input-specific parse errors."""
+    path = str(structure_path)
+    if path.endswith(".pdb"):
+        parser = Bio.PDB.PDBParser()
+    elif path.endswith(".cif"):
+        parser = Bio.PDB.MMCIFParser()
     else:
-        raise ValueError(f'Unrecognized file extension: {structure_path}')
-    model = structure[0]
+        raise StructureError(f"Unrecognized file extension: {path}")
+    try:
+        structure = parser.get_structure(os.path.basename(path), path)
+        model = next(structure.get_models())
+    except StopIteration:
+        raise StructureError("Structure contains no coordinate model") from None
+    except (OSError, ValueError, KeyError, IndexError, TypeError, PDBConstructionException) as exc:
+        _explain_parse_error(path, parser, exc)
+    if not model.child_list:
+        raise StructureError("First model contains no chains")
     return model
 
 
@@ -43,6 +91,8 @@ def get_model_structure_residues(structure_model: Bio.PDB.Structure, chain='A') 
     """
     residues = []
     res_index = 1
+    if chain not in structure_model:
+        raise StructureError(f"Chain {chain!r} is absent from the first model")
     for biores in structure_model[chain].child_list:
         res_num = biores.id[1]
         res_ins = biores.id[2]
@@ -54,6 +104,10 @@ def get_model_structure_residues(structure_model: Bio.PDB.Structure, chain='A') 
         if aa3 not in _3to1:
             continue
 
+        for atom in BACKBONE_ATOMS:
+            if atom not in biores:
+                raise StructureError(f"chain {chain!r}, residue {res_label}: missing backbone atom {atom}")
+            _check_coordinates(chain, res_label, atom, biores[atom].coord)
         aa = _3to1[aa3]
         res = Residue(res_index, res_label, aa)
         residues.append(res)
@@ -61,35 +115,61 @@ def get_model_structure_residues(structure_model: Bio.PDB.Structure, chain='A') 
         # increment the residue index after we have filtered out non-standard amino acids
         res_index += 1
     
+    if not residues:
+        raise StructureError(f"Chain {chain!r} contains no scorable residues")
     return residues
 
 
 def inference_time_create_features(pdb_path, feature_config, chain="A", *,
                                    model_structure: Bio.PDB.Structure=None,
                                    renumber_pdbs=True, stride_path=constants.STRIDE_EXE,
+                                   model_residues=None,
                                    ):
-    if pdb_path.endswith(".cif"):
-        pdb_path = cif2pdb(pdb_path)
-
-    if not model_structure:
+    if model_structure is None:
         model_structure = get_model_structure(pdb_path)
-
-    dist_matrix = get_distance(model_structure, chain=chain)
-    if renumber_pdbs:
-        output_pdb_path = pdb_path.replace('.pdb', '_renum.pdb').replace('.cif', '_renum.cif')
-        renum_pdb_file(pdb_path, output_pdb_path)
-    else:
-        output_pdb_path = pdb_path
-    ss_filepath = pdb_path + '_ss.txt'
-    calculate_ss(output_pdb_path, chain, stride_path, ssfile=ss_filepath)
-    helix, strand = make_ss_matrix(ss_filepath, nres=dist_matrix.shape[-1])
+    if model_residues is None:
+        model_residues = get_model_structure_residues(model_structure, chain)
+    dist_matrix = get_distance(model_structure, chain)
+    source_path = pdb_path
+    with tempfile.TemporaryDirectory() as tmpdir:
+        stride_chain = chain
+        if pdb_path.endswith(".cif"):
+            chain_map = {}
+            try:
+                pdb_path = cif2pdb(pdb_path, os.path.join(tmpdir, "input.pdb"), chain_map=chain_map)
+            except (OutOfChainsError, PDBIOException, ValueError) as exc:
+                raise StructureError(f"Cannot convert chain {chain!r} to PDB: {exc}") from exc
+            stride_chain = chain_map[chain]
+        residue_map = {}
+        if renumber_pdbs:
+            output_pdb_path = os.path.join(tmpdir, "renum.pdb")
+            renum_pdb_file(pdb_path, output_pdb_path, residue_map=residue_map)
+            pdb_path = output_pdb_path
+        expected = []
+        for residue in model_residues:
+            label = residue.res_label
+            if renumber_pdbs:
+                key = (stride_chain, label, _1TO3[residue.aa])
+                if key not in residue_map:
+                    raise StructureError(f"Cannot map chain {chain!r}, residue {label} to STRIDE input")
+                label = residue_map[key]
+            expected.append((label, residue.aa))
+        ss_filepath = os.path.join(tmpdir, "ss.txt")
+        try:
+            calculate_ss(pdb_path, stride_chain, stride_path, ssfile=ss_filepath)
+        except NoHydrogenBondsError:
+            LOG.warning(
+                "STRIDE found no hydrogen bonds for %s (chain %r); treating as all-coil",
+                source_path, chain,
+            )
+            helix = np.zeros((len(expected), len(expected)), dtype=np.float32)
+            strand = np.zeros_like(helix)
+        else:
+            helix, strand = make_ss_matrix(ss_filepath, len(expected), chain=stride_chain, expected=expected)
     if feature_config['ss_bounds']:
         end_res_val = -1 if feature_config['negative_ss_end'] else 1
         helix_boundaries = make_boundary_matrix(helix, end_res_val=end_res_val)
         strand_boundaries = make_boundary_matrix(strand, end_res_val=end_res_val)
-    if renumber_pdbs:
-        os.remove(output_pdb_path)
-    os.remove(ss_filepath)
     LOG.info(f"Distance matrix shape: {dist_matrix.shape}, SS matrix shape: {helix.shape}")
     if feature_config['ss_bounds']:
         if feature_config['same_channel_boundaries_and_ss']:

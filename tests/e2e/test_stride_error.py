@@ -1,47 +1,73 @@
-import os
-from pathlib import Path
+import csv
+import shutil
 import subprocess
+import sys
 
-from test_basic_usage import REPO_ROOT, DATA_DIR, normalise_output
+from test_basic_usage import DATA_DIR, REPO_ROOT
 
-def test_basic_usage(tmp_path):
 
-    # setup test data
-    af_id = "AF-A0A0A9LVA1-F1-model_v4"
-    example_structure_path = DATA_DIR / f"{af_id}.pdb"
-    expected_cols = [
-        ['chain_id', 'sequence_md5', 'nres', 'ndom', 'chopping', 'confidence'],
-        ['AF-A0A0A9LVA1-F1-model_v4', 'aed99aecb8126442b8129ea77da917af', '16', '0', 'NULL', '0.932'],
-    ]
-    expected_output = "\n".join(["\t".join(row) for row in expected_cols])
-    orig_path = Path.cwd()
-    script_path = REPO_ROOT / "get_predictions.py"
+def run_cli(inputs, output, *extra):
+    return subprocess.run(
+        [sys.executable, str(REPO_ROOT / "get_predictions.py"), *inputs, "-o", str(output), *extra],
+        cwd=output.parent, capture_output=True, text=True,
+    )
+
+
+def read_tsv(path):
+    with path.open(newline="") as stream:
+        return list(csv.DictReader(stream, delimiter="\t"))
+
+
+def test_valid_no_hydrogen_bonds_structure_succeeds(tmp_path):
+    source = DATA_DIR / "AF-A0A0A9LVA1-F1-model_v4.pdb"
+    output = tmp_path / "predictions.tsv"
+    errors = tmp_path / "predictions.errors.tsv"
     model_path = REPO_ROOT / "saved_models" / "model_v1"
 
-    results_file = tmp_path / "test_output.tsv"
+    completed = run_cli(
+        ["--structure_file", str(source)],
+        output,
+        "--model_dir", str(model_path),
+        "--renumber_pdbs",
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert "no hydrogen bonds" in completed.stderr.lower()
+    assert not errors.exists()
+    rows = read_tsv(output)
+    assert len(rows) == 1
+    assert rows[0]["chain_id"] == "AF-A0A0A9LVA1-F1-model_v4"
+    assert rows[0]["sequence_md5"] == "aed99aecb8126442b8129ea77da917af"
+    assert rows[0]["nres"] == "16"
+    assert rows[0]["ndom"] == "0"
+    assert rows[0]["chopping"] == "NULL"
+    assert rows[0]["confidence"] == "0.932"
 
-    # make sure we can run this in an isolated directory
-    results_output = None
-    try:
-        os.chdir(str(tmp_path))
-        cmd_args = ["python", str(script_path), "--structure_file", str(example_structure_path), "-o", str(results_file),
-                    "--model_dir", str(model_path), "--renumber_pdbs",
-                    ]
-        completed_process = subprocess.run(cmd_args, check=True, capture_output=True)
-        results_output = results_file.read_text().strip()
-    except subprocess.CalledProcessError as e:
-        print(f"ERROR: CMD: {e.cmd}")
-        print(f"ERROR: STDOUT: {e.stdout.decode()}")
-        print(f"ERROR: STDERR: {e.stderr.decode()}")
-        raise
-    finally:
-        os.chdir(str(orig_path))
 
-    # check the process ran successfully
-    assert completed_process.returncode == 0
+def test_failed_chain_is_retryable(tmp_path):
+    source = tmp_path / "target.pdb"
+    lines = (DATA_DIR / "AF-A0A1W2PQ64-F1-model_v4.pdb").read_text().splitlines(keepends=True)
+    missing_n = [
+        line for line in lines
+        if not (line.startswith("ATOM  ") and line[12:16].strip() == "N" and line[22:26].strip() == "25")
+    ]
+    source.write_text("".join(missing_n))
+    output = tmp_path / "predictions.tsv"
+    errors = tmp_path / "predictions.errors.tsv"
+    inputs = ["--structure_file", str(source)]
 
-    # check the output file has the expected content
-    assert normalise_output(results_output) == normalise_output(expected_output)
+    failed = run_cli(inputs, output)
+    assert failed.returncode == 1
+    assert "missing backbone atom N" in failed.stderr
+    assert not output.exists()
+    rows = read_tsv(errors)
+    assert len(rows) == 1 and rows[0]["chain_id"] == "target"
+    assert "missing backbone atom N" in rows[0]["reason"]
 
-    # check that the logs warned about stride failing
-    assert "Stride failed" in completed_process.stderr.decode()
+    shutil.copyfile(DATA_DIR / "AF-A0A1W2PQ64-F1-model_v4.pdb", source)
+    retry = run_cli(inputs, output, "--append")
+    assert retry.returncode == 0, retry.stderr
+    assert len(read_tsv(output)) == 1
+    assert not errors.exists()
+    saved = output.read_bytes()
+    assert run_cli(inputs, output, "--append").returncode == 0
+    assert output.read_bytes() == saved

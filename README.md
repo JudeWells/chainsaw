@@ -29,6 +29,21 @@ or
 Note that the output predicted boundaries are based on residue consecutive indexing
 starting from 1 (not based on pdb auth numbers).
 
+### Incomplete structures and STRIDE errors
+
+Chainsaw requires finite N, CA, C, and O coordinates for each scored residue. Side-chain atoms
+and explicit hydrogens are optional. STRIDE must assign every scored residue in the selected
+chain. A complete all-coil assignment is valid, including structures where STRIDE finds no
+hydrogen bonds.
+
+A failed input has no prediction row. Its filename stem and diagnostic are written to a
+sibling TSV (for example, `predictions.errors.tsv` for `predictions.tsv`). Directory runs
+continue through the remaining inputs and return exit code 1 if any input failed. After
+repairing the inputs, rerun with `--append` to skip completed predictions and retry failures.
+Successful retries clear their error entries. The error file is removed when it is empty.
+Append mode trusts rows already in the predictions TSV. To revalidate results produced by an
+older Chainsaw version, use a new output path.
+
 ## Installation Troubleshooting
 If setup.sh fails follow the instructions below:
 

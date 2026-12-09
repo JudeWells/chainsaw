@@ -25,7 +25,7 @@ DATA_DIR = REPO_ROOT / "tests" / "fixtures"
     (
         "5yclA", 
         ["--use_first_chain"], 
-        ['5yclA', '7990687b137db1903004b3a9e97e3f09', '131', '2', '7-71,74-140', '0.912']
+        ['5yclA', '7990687b137db1903004b3a9e97e3f09', '131', '2', '7-70,72-136', '0.913']
     ),
 ))
 def test_basic_usage(tmp_path, model_id, extra_args, result_cols):
