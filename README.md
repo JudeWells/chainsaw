@@ -33,7 +33,8 @@ starting from 1 (not based on pdb auth numbers).
 
 Chainsaw requires finite N, CA, C, and O coordinates for each scored residue. Side-chain atoms
 and explicit hydrogens are optional. STRIDE must assign every scored residue in the selected
-chain. A complete all-coil assignment is valid.
+chain. A complete all-coil assignment is valid, including structures where STRIDE finds no
+hydrogen bonds.
 
 A failed input has no prediction row. Its filename stem and diagnostic are written to a
 sibling TSV (for example, `predictions.errors.tsv` for `predictions.tsv`). Directory runs

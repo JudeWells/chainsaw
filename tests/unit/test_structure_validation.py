@@ -107,3 +107,13 @@ def test_mmcif_chain_uses_same_short_id_in_every_model():
             model.add(Chain.Chain(name))
     assert rename_chains(structure) == {"A": "A", "B": "AA"}
     assert [[c.id for c in m] for m in structure] == [["A", "B"], ["A", "B"]]
+
+
+def test_valid_zero_hbond_structure_treated_as_all_coil():
+    no_hbond_fixture = Path(__file__).parents[1] / "fixtures/AF-A0A0A9LVA1-F1-model_v4.pdb"
+    features = featurisers.inference_time_create_features(
+        str(no_hbond_fixture), {"ss_bounds": False}, chain="A"
+    )
+    assert features.shape == (1, 3, 16, 16)
+    assert features[0, 0].any()
+    assert not features[0, 1:].any()

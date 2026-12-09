@@ -15,7 +15,7 @@ import subprocess
 import numpy as np
 
 from src.constants import _3to1
-from src.errors import StructureError
+from src.errors import NoHydrogenBondsError, StructureError
 from src.utils import pdb_reres
 import logging
 LOG = logging.getLogger(__name__)
@@ -30,7 +30,12 @@ def calculate_ss(pdbfile, chain, stride_path, ssfile='pdb_ss'):
                                 text=True, errors="replace")
         if result.returncode:
             diagnostic = result.stderr.strip().replace(str(pdbfile), "input structure")
-            raise StructureError(f"chain {chain!r}: STRIDE exited {result.returncode}: {diagnostic}")
+            error_cls = (
+                NoHydrogenBondsError
+                if result.returncode == 1 and "No hydrogen bonds found" in result.stderr
+                else StructureError
+            )
+            raise error_cls(f"chain {chain!r}: STRIDE exited {result.returncode}: {diagnostic}")
 
 
 def make_ss_matrix(ss_path, nres, *, chain=None, expected=None):

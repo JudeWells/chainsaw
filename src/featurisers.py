@@ -14,7 +14,7 @@ from scipy.spatial import distance_matrix
 from src import constants
 from src.constants import _3to1
 from Bio.PDB.PDBExceptions import PDBConstructionException, PDBIOException
-from src.errors import StructureError
+from src.errors import NoHydrogenBondsError, StructureError
 from src.utils.cif2pdb import cif2pdb, OutOfChainsError
 from src.utils.secondary_structure import renum_pdb_file, \
     calculate_ss, make_ss_matrix
@@ -125,11 +125,12 @@ def inference_time_create_features(pdb_path, feature_config, chain="A", *,
                                    renumber_pdbs=True, stride_path=constants.STRIDE_EXE,
                                    model_residues=None,
                                    ):
+    if model_structure is None:
+        model_structure = get_model_structure(pdb_path)
     if model_residues is None:
-        if model_structure is None:
-            model_structure = get_model_structure(pdb_path)
         model_residues = get_model_structure_residues(model_structure, chain)
     dist_matrix = get_distance(model_structure, chain)
+    source_path = pdb_path
     with tempfile.TemporaryDirectory() as tmpdir:
         stride_chain = chain
         if pdb_path.endswith(".cif"):
@@ -154,8 +155,17 @@ def inference_time_create_features(pdb_path, feature_config, chain="A", *,
                 label = residue_map[key]
             expected.append((label, residue.aa))
         ss_filepath = os.path.join(tmpdir, "ss.txt")
-        calculate_ss(pdb_path, stride_chain, stride_path, ssfile=ss_filepath)
-        helix, strand = make_ss_matrix(ss_filepath, len(expected), chain=stride_chain, expected=expected)
+        try:
+            calculate_ss(pdb_path, stride_chain, stride_path, ssfile=ss_filepath)
+        except NoHydrogenBondsError:
+            LOG.warning(
+                "STRIDE found no hydrogen bonds for %s (chain %r); treating as all-coil",
+                source_path, chain,
+            )
+            helix = np.zeros((len(expected), len(expected)), dtype=np.float32)
+            strand = np.zeros_like(helix)
+        else:
+            helix, strand = make_ss_matrix(ss_filepath, len(expected), chain=stride_chain, expected=expected)
     if feature_config['ss_bounds']:
         end_res_val = -1 if feature_config['negative_ss_end'] else 1
         helix_boundaries = make_boundary_matrix(helix, end_res_val=end_res_val)

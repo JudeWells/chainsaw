@@ -13,3 +13,7 @@ class FileExistsError(BaseError):
 
 class StructureError(BaseError, ValueError):
     """The input chain cannot produce validated inference features."""
+
+
+class NoHydrogenBondsError(StructureError):
+    """STRIDE found no backbone hydrogen bonds in the selected chain."""
